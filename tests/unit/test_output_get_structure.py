@@ -3,6 +3,7 @@ import pytest
 from opi.exceptions import OpiOutputNotParsedError
 from opi.input.structures import Structure
 from opi.output.core import Output
+from opi.utils.units import ANGST_TO_AU
 
 """
 Unit tests for Output structure getters.
@@ -175,3 +176,74 @@ def test_get_structure_out_preferred_over_xyz(output_no_json: Output):
     assert structure.atoms[0].coordinates.coordinates.tolist() == (
         expected.atoms[0].coordinates.coordinates.tolist()
     )
+
+
+def _engrad_text(structure: Structure, gradient: list[float]) -> str:
+    """`.engrad` file as written by ORCA for `structure` (coordinates in Bohr) and `gradient`."""
+    lines = ["#", "# Number of atoms", "#", f" {len(structure.atoms)}"]
+    lines += ["#", "# The current total energy in Eh", "#", "    -76.358816315636"]
+    lines += ["#", "# The current gradient in Eh/bohr", "#"]
+    lines += [f"{value:21.12f}" for value in gradient]
+    lines += ["#", "# The atomic numbers and current coordinates in Bohr", "#"]
+    for atom in structure.atoms:
+        x, y, z = (value * ANGST_TO_AU for value in atom.coordinates.coordinates)
+        lines.append(f"{atom.element.atomic_number:4d} {x:13.7f} {y:13.7f} {z:13.7f}")
+    return "\n".join(lines) + "\n"
+
+
+_ENGRAD_GRADIENT = [1.0e-5, 0.0, -2.0e-5, -3.0e-5, 0.0, 4.0e-5, 2.0e-5, 0.0, -2.0e-5]
+
+
+@pytest.mark.unit
+@pytest.mark.output
+def test_get_gradient_engrad_fallback(output_xyz_only: Output):
+    """Without a gradient in JSON and .out file, the gradient of the final geometry is read from `job.engrad`."""
+    structure = output_xyz_only.get_structure()
+    assert structure is not None
+    (output_xyz_only.working_dir / "job.engrad").write_text(
+        _engrad_text(structure, _ENGRAD_GRADIENT)
+    )
+
+    assert output_xyz_only.get_gradient() == pytest.approx(_ENGRAD_GRADIENT)
+
+
+@pytest.mark.unit
+@pytest.mark.output
+def test_get_gradient_engrad_other_geometry(output_xyz_only: Output):
+    """A `job.engrad` file calculated for another geometry is not used."""
+    structure = output_xyz_only.get_structure()
+    assert structure is not None
+    structure.atoms[0].coordinates = (1.0, 0.0, 0.0)
+    (output_xyz_only.working_dir / "job.engrad").write_text(
+        _engrad_text(structure, _ENGRAD_GRADIENT)
+    )
+
+    assert output_xyz_only.get_gradient() is None
+
+
+@pytest.mark.unit
+@pytest.mark.output
+def test_get_gradient_engrad_no_fallback(output_xyz_only: Output):
+    """Without fallback, the unparsed JSON is reported instead of reading `job.engrad`."""
+    structure = output_xyz_only.get_structure()
+    assert structure is not None
+    (output_xyz_only.working_dir / "job.engrad").write_text(
+        _engrad_text(structure, _ENGRAD_GRADIENT)
+    )
+
+    with pytest.raises(OpiOutputNotParsedError):
+        output_xyz_only.get_gradient(fallback=False)
+
+
+@pytest.mark.unit
+@pytest.mark.output
+def test_get_gradient_out_preferred_over_engrad(output_no_json: Output):
+    """A gradient in the .out file takes precedence over the `job.engrad` file."""
+    expected = output_no_json.get_gradient(index=0)
+    structure = output_no_json.get_structure(index=0)
+    assert expected is not None and structure is not None
+    (output_no_json.working_dir / "job.engrad").write_text(
+        _engrad_text(structure, _ENGRAD_GRADIENT)
+    )
+
+    assert output_no_json.get_gradient(index=0) == expected

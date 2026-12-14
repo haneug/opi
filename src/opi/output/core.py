@@ -2315,7 +2315,9 @@ class Output:
         fallback : bool, default: True
             If True and the JSON output is unavailable or lacks the gradient, attempt to parse the gradient
             from the plain-text `.out` file by grepping for "CARTESIAN GRADIENT" in the section of the
-            requested geometry.
+            requested geometry. If the `.out` file holds no gradient (ORCA omits it, e.g., for SURFF
+            calculations with more than 5000 atoms), the gradient is read from the `<basename>.engrad`
+            file, provided its coordinates match the structure of the requested geometry.
 
         Returns
         ----------
@@ -2343,7 +2345,10 @@ class Output:
         if not fallback:
             return None
 
-        return self._grep_gradient(index)
+        gradient = self._grep_gradient(index)
+        if gradient is None:
+            gradient = self._read_engrad_gradient(index)
+        return gradient
 
     def get_structure(
         self, *, index: int = -1, with_fragments: bool = True, fallback: bool = True
@@ -2561,6 +2566,50 @@ class Output:
 
         # > Charge and multiplicity stay None if they cannot be determined
         return Structure(structure.atoms, charge=self.get_charge(), multiplicity=self.get_mult())
+
+    def _read_engrad_gradient(self, index: int, /) -> list[StrictFiniteFloat] | None:
+        """
+        Read the gradient from the `<basename>.engrad` file (Eh/Bohr) if it belongs to geometry `index`.
+
+        The `.engrad` file only holds the gradient of the last gradient calculation. It is assigned to
+        geometry `index` only if its atomic numbers and coordinates match the structure of that geometry.
+        """
+        engrad_file = self.get_file(".engrad")
+        if not engrad_file.is_file():
+            return None
+
+        # > Layout: number of atoms, energy, 3N gradient components, N lines "Z x y z" (Bohr),
+        # > each section preceded by comment lines starting with "#"
+        values = [
+            line.split()
+            for line in engrad_file.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        try:
+            num_atoms = int(values[0][0])
+            gradient: list[StrictFiniteFloat] = [
+                float(line[0]) for line in values[2 : 2 + 3 * num_atoms]
+            ]
+            atoms = [
+                (int(line[0]), [float(x) * AU_TO_ANGST for x in line[1:4]])
+                for line in values[2 + 3 * num_atoms : 2 + 4 * num_atoms]
+            ]
+        except (IndexError, ValueError):
+            return None
+        if len(gradient) != 3 * num_atoms or len(atoms) != num_atoms:
+            return None
+
+        # > Only use the gradient if it was calculated for the requested geometry
+        structure = self.get_structure(index=index)
+        if structure is None or len(structure.atoms) != num_atoms:
+            return None
+        for atom, (atomic_number, coordinates) in zip(structure.atoms, atoms):
+            if isinstance(atom, Atom) and atom.element.atomic_number != atomic_number:
+                return None
+            if not np.allclose(atom.coordinates.coordinates, coordinates, rtol=0.0, atol=1e-4):
+                return None
+
+        return gradient
 
     def _grep_gradient(self, index: int, /) -> list[StrictFiniteFloat] | None:
         """Parse gradient from "CARTESIAN GRADIENT" block of geometry `index` in the .out file (Eh/Bohr)."""
